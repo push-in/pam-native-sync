@@ -1,5 +1,9 @@
 # Changelog
 
+## 0.2.2 - 2026-12-02
+
+- Documentation links point to https://pamphp.com. No code changes.
+
 ## Unreleased
 
 - Treat pull page-budget exhaustion as a recoverable failed run instead of
