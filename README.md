@@ -73,6 +73,8 @@ $engine->synchronize(function (SyncRunReport $report) use ($engine, $session): v
 
 `signOut()` deletes the pending outbox, the replicated records and every cursor in one transaction (on PAM Native 1.61+ it also compacts the database file). Pending operations are discarded, not sent. It throws `LogicException` while a `synchronize()` run is active; wait for its report first. Without it, the next account's first run pushes the previous account's pending edits with the new token and resumes from the previous account's cursor, so its replica stays incomplete.
 
+If the server refuses the stored cursor (a `422` with a `cursor` validation error, which pam-native-sync-laravel returns for a cursor of another account), the engine pulls again from an empty cursor once in that run and keeps the outbox.
+
 If several accounts must keep their offline data on the same device, give each one its own database instead. Database names allow only `A-Z a-z 0-9 _ . -`, and hashing keeps e-mail addresses out of file names:
 
 ```php

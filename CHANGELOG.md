@@ -11,6 +11,16 @@
   discarded; call `synchronize()` first to send them. On PAM Native 1.61+ the
   SQLite store also compacts the database so deleted payloads do not stay
   readable in free pages or the log.
+- When the server refuses the stored cursor (HTTP 422 with a `cursor`
+  validation error, as pam-native-sync-laravel answers for a cursor of another
+  account, a tampered one or an expired one), the run pulls once more from an
+  empty cursor instead of failing on every run. The outbox is kept.
+  `SyncPullResult` gains `cursorRejected`.
+
+### Fixes
+
+- A failed pull now ends the run as failed with the transport's message.
+  It used to raise a `TypeError` from an undefined variable in the engine.
 
 ### Changes for users
 

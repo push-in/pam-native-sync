@@ -78,9 +78,9 @@ final readonly class HttpSyncTransport implements SyncTransport
 
     public function pull(string $cursor, int $limit, Closure $complete): void
     {
-        $this->request([], $cursor, $limit, static function (?array $data, ?string $error) use ($complete, $cursor): void {
+        $this->request([], $cursor, $limit, static function (?array $data, ?string $error, bool $cursorRejected = false) use ($complete, $cursor): void {
             if ($error !== null) {
-                $complete(new SyncPullResult($cursor, [], false, $error));
+                $complete(new SyncPullResult($cursor, [], false, $error, $cursorRejected));
 
                 return;
             }
@@ -115,7 +115,7 @@ final readonly class HttpSyncTransport implements SyncTransport
 
     /**
      * @param list<array<string, mixed>> $operations
-     * @param Closure(?array<string, mixed>, ?string):void $complete
+     * @param Closure(?array<string, mixed>, ?string, bool):void $complete
      */
     private function request(
         array $operations,
@@ -143,7 +143,7 @@ final readonly class HttpSyncTransport implements SyncTransport
                     $message = $response->transportFailed()
                         ? $response->error
                         : "Sync server returned HTTP {$response->statusCode}.";
-                    $complete(null, $message);
+                    $complete(null, $message, self::cursorRejected($response));
 
                     return;
                 }
@@ -153,13 +153,33 @@ final readonly class HttpSyncTransport implements SyncTransport
                     if (!is_array($data)) {
                         throw new JsonException('Expected a JSON object.');
                     }
-                    $complete($data, null);
+                    $complete($data, null, false);
                 } catch (JsonException $exception) {
-                    $complete(null, 'Invalid sync JSON: '.$exception->getMessage());
+                    $complete(null, 'Invalid sync JSON: '.$exception->getMessage(), false);
                 }
             },
             $headers,
             $this->timeoutMs,
         );
+    }
+
+    /**
+     * A validation error on the cursor field (HTTP 422, as Laravel and
+     * pam-native-sync-laravel answer) means the cursor is unusable.
+     */
+    private static function cursorRejected(HttpResponse $response): bool
+    {
+        if ($response->statusCode !== 422) {
+            return false;
+        }
+        try {
+            $data = json_decode($response->body, true, 512, JSON_THROW_ON_ERROR);
+        } catch (JsonException) {
+            return false;
+        }
+
+        return is_array($data)
+            && is_array($data['errors'] ?? null)
+            && array_key_exists('cursor', $data['errors']);
     }
 }

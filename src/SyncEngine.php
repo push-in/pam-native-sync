@@ -166,8 +166,17 @@ final class SyncEngine
         $this->transport->pull(
             $cursor,
             $this->batchSize,
-            function (SyncPullResult $result) use ($page, $total, $complete): void {
+            function (SyncPullResult $result) use ($cursor, $page, $total, $complete): void {
                 if ($result->error !== null) {
+                    // The stored cursor was refused (tampered, expired or
+                    // issued to another account): pull the whole feed once.
+                    // The outbox is untouched and an empty cursor cannot be
+                    // refused again, so this never loops.
+                    if ($result->cursorRejected && $page === 0 && $cursor !== '') {
+                        $this->pullPages('', 0, $total, $complete);
+
+                        return;
+                    }
                     $complete($cursor, $total, 0, $result->error);
 
                     return;
