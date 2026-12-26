@@ -7,6 +7,7 @@ namespace Pam\Native\Sync;
 use Closure;
 use LogicException;
 use Pam\Native\Sync\Contracts\ConflictResolver;
+use Pam\Native\Sync\Contracts\ReportsStoreFailures;
 use Pam\Native\Sync\Contracts\SyncStore;
 use Pam\Native\Sync\Contracts\SyncTransport;
 use Throwable;
@@ -72,20 +73,24 @@ final class SyncEngine
             throw new LogicException('A synchronization run is already active.');
         }
         $this->running = true;
+        $store = $this->bindFailures(
+            fn (Throwable $error) => $this->fail($complete, 'Sync store failed: '.$error->getMessage()),
+        );
 
         try {
-            $this->store->initialize(function () use ($complete): void {
-                $this->store->pending($this->batchSize, function (array $pending) use ($complete): void {
-                    $this->transport->push($pending, function (SyncPushResult $push) use ($pending, $complete): void {
+            $store->initialize(function () use ($store, $complete): void {
+                $store->pending($this->batchSize, function (array $pending) use ($store, $complete): void {
+                    $this->transport->push($pending, function (SyncPushResult $push) use ($store, $pending, $complete): void {
                         if ($push->error !== null) {
                             $this->fail($complete, $push->error);
 
                             return;
                         }
-                        $this->store->acknowledge($push->acknowledged, function () use ($push, $pending, $complete): void {
-                            $this->store->reject($push->rejected, $this->maxAttempts, function () use ($push, $pending, $complete): void {
-                                $this->store->cursor(function (string $cursor) use ($push, $pending, $complete): void {
+                        $store->acknowledge($push->acknowledged, function () use ($store, $push, $pending, $complete): void {
+                            $store->reject($push->rejected, $this->maxAttempts, function () use ($store, $push, $pending, $complete): void {
+                                $store->cursor(function (string $cursor) use ($store, $push, $pending, $complete): void {
                                     $this->pullPages(
+                                        $store,
                                         $cursor,
                                         0,
                                         0,
@@ -131,9 +136,14 @@ final class SyncEngine
      * account's cursor. Pending operations are discarded, not sent; call
      * synchronize() first if they must reach the server.
      *
+     * When the store fails (a full disk, a locked database), nothing is
+     * signed out: $complete is not called, the engine stays usable and the
+     * error goes to $failed, or is thrown to App::onError() without it.
+     *
      * @param Closure(): void $complete
+     * @param (Closure(Throwable): void)|null $failed
      */
-    public function signOut(Closure $complete): void
+    public function signOut(Closure $complete, ?Closure $failed = null): void
     {
         if ($this->running) {
             throw new LogicException(
@@ -141,10 +151,17 @@ final class SyncEngine
             );
         }
         $this->running = true;
+        $store = $this->bindFailures(function (Throwable $error) use ($failed): void {
+            $this->running = false;
+            if ($failed === null) {
+                throw $error;
+            }
+            $failed($error);
+        });
 
         try {
-            $this->store->initialize(function () use ($complete): void {
-                $this->store->clear(function () use ($complete): void {
+            $store->initialize(function () use ($store, $complete): void {
+                $store->clear(function () use ($complete): void {
                     $this->running = false;
                     $complete();
                 });
@@ -158,6 +175,7 @@ final class SyncEngine
 
     /** @param Closure(string, int, int, ?string): void $complete */
     private function pullPages(
+        SyncStore $store,
         string $cursor,
         int $page,
         int $total,
@@ -166,14 +184,14 @@ final class SyncEngine
         $this->transport->pull(
             $cursor,
             $this->batchSize,
-            function (SyncPullResult $result) use ($cursor, $page, $total, $complete): void {
+            function (SyncPullResult $result) use ($store, $cursor, $page, $total, $complete): void {
                 if ($result->error !== null) {
                     // The stored cursor was refused (tampered, expired or
                     // issued to another account): pull the whole feed once.
                     // The outbox is untouched and an empty cursor cannot be
                     // refused again, so this never loops.
                     if ($result->cursorRejected && $page === 0 && $cursor !== '') {
-                        $this->pullPages('', 0, $total, $complete);
+                        $this->pullPages($store, '', 0, $total, $complete);
 
                         return;
                     }
@@ -181,11 +199,11 @@ final class SyncEngine
 
                     return;
                 }
-                $this->store->apply(
+                $store->apply(
                     $result->changes,
                     $result->cursor,
                     $this->resolver,
-                    function (int $conflicts) use ($result, $page, $total, $complete): void {
+                    function (int $conflicts) use ($store, $result, $page, $total, $complete): void {
                         $nextTotal = $total + count($result->changes);
                         if ($result->hasMore) {
                             if ($page + 1 >= $this->maxPullPages) {
@@ -199,6 +217,7 @@ final class SyncEngine
                                 return;
                             }
                             $this->pullPages(
+                                $store,
                                 $result->cursor,
                                 $page + 1,
                                 $nextTotal,
@@ -224,6 +243,20 @@ final class SyncEngine
                 );
             },
         );
+    }
+
+    /**
+     * The store for one run or sign-out: a store that reports failures hands
+     * them to $failed, so a failed operation finishes the run instead of
+     * leaving it active forever.
+     *
+     * @param Closure(Throwable): void $failed
+     */
+    private function bindFailures(Closure $failed): SyncStore
+    {
+        return $this->store instanceof ReportsStoreFailures
+            ? $this->store->withFailureHandler($failed)
+            : $this->store;
     }
 
     /** @param Closure(SyncRunReport): void $complete */
