@@ -59,6 +59,26 @@ $engine->synchronize(fn (SyncRunReport $report) => null);
 
 `SyncTransport` is provider-neutral. The built-in `HttpSyncTransport` speaks the documented JSON protocol and works with Laravel, PAM HTTP or any other compatible server without adding a backend package to the app. SQLite writes are prepared, and remote changes plus cursor advancement are committed in one native transaction. Server versions are monotonic, so stale pulls cannot overwrite newer replicas.
 
+<a id="signing-out"></a>
+### Signing out and switching accounts
+
+The local store does not record which account wrote it. When someone signs out on a shared device, call `signOut()` before the next account signs in:
+
+```php
+// Optional: send what is still pending while the old token is valid.
+$engine->synchronize(function (SyncRunReport $report) use ($engine, $session): void {
+    $engine->signOut(fn () => $session->signOut());
+});
+```
+
+`signOut()` deletes the pending outbox, the replicated records and every cursor in one transaction (on PAM Native 1.61+ it also compacts the database file). Pending operations are discarded, not sent. It throws `LogicException` while a `synchronize()` run is active; wait for its report first. Without it, the next account's first run pushes the previous account's pending edits with the new token and resumes from the previous account's cursor, so its replica stays incomplete.
+
+If several accounts must keep their offline data on the same device, give each one its own database instead. Database names allow only `A-Z a-z 0-9 _ . -`, and hashing keeps e-mail addresses out of file names:
+
+```php
+new SQLiteSyncStore('pam-sync-'.hash('sha256', $accountId).'.db');
+```
+
 <a id="platform-support"></a>
 ## <picture><img src=".github/assets/icons/grid.svg" width="22" height="22" alt=""></picture> Platform support
 

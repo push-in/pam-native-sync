@@ -123,6 +123,39 @@ final class SyncEngine
         }
     }
 
+    /**
+     * Forgets everything the signed-in account left on this device: pending
+     * operations, replicated records and cursors. Call it before another
+     * account signs in, otherwise its first run pushes the previous account's
+     * pending operations with the new token and resumes from the previous
+     * account's cursor. Pending operations are discarded, not sent; call
+     * synchronize() first if they must reach the server.
+     *
+     * @param Closure(): void $complete
+     */
+    public function signOut(Closure $complete): void
+    {
+        if ($this->running) {
+            throw new LogicException(
+                'A synchronization run is active; wait for its report before signing out.',
+            );
+        }
+        $this->running = true;
+
+        try {
+            $this->store->initialize(function () use ($complete): void {
+                $this->store->clear(function () use ($complete): void {
+                    $this->running = false;
+                    $complete();
+                });
+            });
+        } catch (Throwable $error) {
+            $this->running = false;
+
+            throw $error;
+        }
+    }
+
     /** @param Closure(string, int, int, ?string): void $complete */
     private function pullPages(
         string $cursor,

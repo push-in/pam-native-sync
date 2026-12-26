@@ -1,10 +1,28 @@
 # Changelog
 
+## Unreleased
+
+### Security
+
+- Add `SyncEngine::signOut()`. It deletes the pending outbox, the replicated
+  records and every cursor in one transaction, so the next account on a shared
+  device does not push the previous account's pending edits with its own token
+  or resume from the previous account's cursor. Pending operations are
+  discarded; call `synchronize()` first to send them. On PAM Native 1.61+ the
+  SQLite store also compacts the database so deleted payloads do not stay
+  readable in free pages or the log.
+
+### Changes for users
+
+- `SyncStore` gains `clear(Closure $complete)`. Custom store implementations
+  must add it; the bundled `SQLiteSyncStore` and `InMemorySyncStore` implement
+  it.
+
 ## 0.2.2 - 2026-12-02
 
 - Documentation links point to https://pamphp.com. No code changes.
 
-## Unreleased
+## 0.1.1 - 2026-08-03
 
 - Treat pull page-budget exhaustion as a recoverable failed run instead of
   silently reporting success with server pages still pending.
