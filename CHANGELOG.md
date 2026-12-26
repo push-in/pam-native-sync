@@ -21,12 +21,24 @@
 
 - A failed pull now ends the run as failed with the transport's message.
   It used to raise a `TypeError` from an undefined variable in the engine.
+- A native SQLite failure (SQLITE_BUSY, a full disk, an I/O error) during
+  `synchronize()` now ends the run with a `Failed` report
+  (`Sync store failed: <message>`). The run used to stay active forever: no
+  report arrived and every later `synchronize()` threw `LogicException` until
+  the app restarted. `signOut()` gains an optional `$failed` closure for the
+  same case; without it the error reaches `App::onError()`, and in both cases
+  nothing is signed out and the engine stays usable.
 
 ### Changes for users
 
 - `SyncStore` gains `clear(Closure $complete)`. Custom store implementations
   must add it; the bundled `SQLiteSyncStore` and `InMemorySyncStore` implement
   it.
+- New optional contract `Contracts\ReportsStoreFailures`. A custom store that
+  implements it gets a failure handler for each run and sign-out; a store
+  without it behaves as before. `SQLiteSyncStore` implements it and is no
+  longer declared `readonly` (it is still `final` and its properties are still
+  read-only).
 
 ## 0.2.2 - 2026-12-02
 
