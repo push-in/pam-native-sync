@@ -57,7 +57,32 @@ $engine->upsert('todos', 'todo-42', ['title' => 'Ship'], 7, fn ($operation) => n
 $engine->synchronize(fn (SyncRunReport $report) => null);
 ```
 
-`SyncTransport` is provider-neutral. The built-in `HttpSyncTransport` speaks the documented JSON protocol and works with Laravel, PAM HTTP or any other compatible server without adding a backend package to the app. SQLite writes are prepared, and remote changes plus cursor advancement are committed in one native transaction. Server versions are monotonic, so stale pulls cannot overwrite newer replicas.
+`SyncTransport` is provider-neutral. The built-in `HttpSyncTransport` speaks the documented JSON protocol and works with Laravel, PAM HTTP or any other compatible server without adding a backend package to the app. SQLite writes are prepared, and remote changes plus cursor advancement are committed in one native transaction. When a SQLite call fails natively (SQLITE_BUSY, a full disk, an I/O error), the run ends with a `Failed` report whose message starts with `Sync store failed:`, and the next `synchronize()` starts normally. Server versions are monotonic, so stale pulls cannot overwrite newer replicas.
+
+<a id="signing-out"></a>
+### Signing out and switching accounts
+
+The local store does not record which account wrote it. When someone signs out on a shared device, call `signOut()` before the next account signs in:
+
+```php
+// Optional: send what is still pending while the old token is valid.
+$engine->synchronize(function (SyncRunReport $report) use ($engine, $session): void {
+    $engine->signOut(
+        fn () => $session->signOut(),
+        fn (Throwable $error) => $session->reportSignOutFailure($error),
+    );
+});
+```
+
+`signOut()` deletes the pending outbox, the replicated records and every cursor in one transaction (on PAM Native 1.61+ it also compacts the database file). Pending operations are discarded, not sent. It throws `LogicException` while a `synchronize()` run is active; wait for its report first. If the store fails (a locked database, a full disk), nothing is deleted and the first closure is not called, so the session is not signed out with the old data still on the device; the error goes to the second closure, or to `App::onError()` without one, and `signOut()` can be called again. Without it, the next account's first run pushes the previous account's pending edits with the new token and resumes from the previous account's cursor, so its replica stays incomplete.
+
+If the server refuses the stored cursor (a `422` with a `cursor` validation error, which pam-native-sync-laravel returns for a cursor of another account), the engine pulls again from an empty cursor once in that run and keeps the outbox.
+
+If several accounts must keep their offline data on the same device, give each one its own database instead. Database names allow only `A-Z a-z 0-9 _ . -`, and hashing keeps e-mail addresses out of file names:
+
+```php
+new SQLiteSyncStore('pam-sync-'.hash('sha256', $accountId).'.db');
+```
 
 <a id="platform-support"></a>
 ## <picture><img src=".github/assets/icons/grid.svg" width="22" height="22" alt=""></picture> Platform support
