@@ -2,6 +2,13 @@
 
 ## Unreleased
 
+### Fixed
+
+- Require PAM Native 1.7 or newer, in `composer.json` and
+  `pam-native.plugin.json`. The SQLite store and the sign-out path call
+  `App::onError()`, which older releases do not have. CI now also runs the
+  contracts with the lowest allowed dependencies.
+
 ### Security
 
 - Add `SyncEngine::signOut()`. It deletes the pending outbox, the replicated
