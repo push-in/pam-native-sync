@@ -91,7 +91,7 @@ new SQLiteSyncStore('pam-sync-'.hash('sha256', $accountId).'.db');
 | --- | --- | --- |
 | Android | API 26+ | No runtime permissions declared |
 | iOS | 15.0+ | No usage descriptions declared |
-| PAM Native | 0.8.0 to < 2.0.0 | From `pam-native.plugin.json`; PHP 8.5+ |
+| PAM Native | 1.7.0 to < 2.0.0 | From `pam-native.plugin.json`; PHP 8.5+ |
 
 <a id="what-you-can-build"></a>
 ## <picture><img src=".github/assets/icons/sparkle.svg" width="22" height="22" alt=""></picture> What you can build
