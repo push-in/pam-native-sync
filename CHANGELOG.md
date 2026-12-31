@@ -13,7 +13,11 @@
   every later `synchronize()` threw "A synchronization run is already active".
   The run now ends as `Failed` with the exception's message. An SQLite outbox
   row with an unknown `operation_kind` ends the run as `Failed` ("Sync store
-  failed: …") instead of reaching `App::onError()` with the engine stuck.
+  failed: …") instead of reaching `App::onError()` with the engine stuck, and so
+  does a `ConflictResolver` or a pulled payload (invalid UTF-8) that throws inside
+  the SQLite store. A callback that arrives after its run already reported (a
+  transport that threw and then answered) is dropped: it no longer sends a second
+  report, frees the next run's lock or ends a sign-out in progress.
 - Require PAM Native 1.7 or newer, in `composer.json` and
   `pam-native.plugin.json`. The SQLite store and the sign-out path call
   `App::onError()`, which older releases do not have. CI now also runs the
