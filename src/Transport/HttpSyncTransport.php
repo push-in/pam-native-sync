@@ -85,31 +85,34 @@ final readonly class HttpSyncTransport implements SyncTransport
                 return;
             }
 
+            // Only the decoding is guarded: what $complete runs (the store,
+            // the resolver, the application's report callback) is not a
+            // server error, so its exception goes on to the caller.
             try {
-                $changes = array_map(
-                    static fn (array $change): RemoteChange => new RemoteChange(
-                        (string) $change['collection'],
-                        (string) $change['recordId'],
-                        SyncOperationKind::from((int) $change['kind']),
-                        (array) $change['payload'],
-                        (int) $change['version'],
-                        (int) $change['serverTimestampMillis'],
-                    ),
-                    (array) ($data['changes'] ?? []),
-                );
-                $complete(new SyncPullResult(
+                $result = new SyncPullResult(
                     (string) ($data['cursor'] ?? ''),
-                    $changes,
+                    array_map(
+                        static fn (array $change): RemoteChange => new RemoteChange(
+                            (string) $change['collection'],
+                            (string) $change['recordId'],
+                            SyncOperationKind::from((int) $change['kind']),
+                            (array) $change['payload'],
+                            (int) $change['version'],
+                            (int) $change['serverTimestampMillis'],
+                        ),
+                        (array) ($data['changes'] ?? []),
+                    ),
                     (bool) ($data['hasMore'] ?? false),
-                ));
+                );
             } catch (Throwable $exception) {
-                $complete(new SyncPullResult(
+                $result = new SyncPullResult(
                     $cursor,
                     [],
                     false,
                     'Invalid sync response: '.$exception->getMessage(),
-                ));
+                );
             }
+            $complete($result);
         });
     }
 

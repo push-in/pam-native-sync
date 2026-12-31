@@ -16,6 +16,9 @@ final class SyncEngine
 {
     private bool $running = false;
 
+    /** Numbers the runs, so a late failure of a finished run never ends the next one. */
+    private int $run = 0;
+
     public function __construct(
         private readonly SyncStore $store,
         private readonly SyncTransport $transport,
@@ -66,46 +69,81 @@ final class SyncEngine
         );
     }
 
-    /** @param Closure(SyncRunReport): void $complete */
+    /**
+     * Runs one push and pull and reports it to $complete exactly once. A
+     * failure of the store, the transport or the resolver while the run is
+     * active ends it as Failed and frees the engine; an exception $complete
+     * throws is the application's, so it is not reported again and goes on
+     * to the caller (App::onError() in a native callback).
+     *
+     * @param Closure(SyncRunReport): void $complete
+     */
     public function synchronize(Closure $complete): void
     {
         if ($this->running) {
             throw new LogicException('A synchronization run is already active.');
         }
         $this->running = true;
+        $run = ++$this->run;
+        $failed = function (Throwable $error, string $message) use ($run, $complete): void {
+            if (!$this->finish($run)) {
+                throw $error;
+            }
+            $this->fail($complete, $message);
+        };
+        // Every step runs in a callback of the store or the transport, often
+        // a native one, where no try block of this method is on the stack. A
+        // callback that arrives after its run reported (a transport that threw
+        // and then answered anyway) does nothing: the run has its one report.
+        $step = fn (Closure $body): Closure => function (mixed ...$arguments) use ($body, $failed, $run): void {
+            if (!$this->active($run)) {
+                return;
+            }
+            try {
+                $body(...$arguments);
+            } catch (Throwable $error) {
+                $failed($error, $error->getMessage());
+            }
+        };
         $store = $this->bindFailures(
-            fn (Throwable $error) => $this->fail($complete, 'Sync store failed: '.$error->getMessage()),
+            static fn (Throwable $error) => $failed($error, 'Sync store failed: '.$error->getMessage()),
         );
 
-        try {
-            $store->initialize(function () use ($store, $complete): void {
-                $store->pending($this->batchSize, function (array $pending) use ($store, $complete): void {
-                    $this->transport->push($pending, function (SyncPushResult $push) use ($store, $pending, $complete): void {
+        $step(function () use ($store, $complete, $step, $run): void {
+            $store->initialize($step(function () use ($store, $complete, $step, $run): void {
+                $store->pending($this->batchSize, $step(function (array $pending) use ($store, $complete, $step, $run): void {
+                    /** @var list<SyncOperation> $pending the store's pending() contract */
+                    $this->transport->push($pending, $step(function (SyncPushResult $push) use ($store, $complete, $step, $run): void {
                         if ($push->error !== null) {
-                            $this->fail($complete, $push->error);
+                            if ($this->finish($run)) {
+                                $this->fail($complete, $push->error);
+                            }
 
                             return;
                         }
-                        $store->acknowledge($push->acknowledged, function () use ($store, $push, $pending, $complete): void {
-                            $store->reject($push->rejected, $this->maxAttempts, function () use ($store, $push, $pending, $complete): void {
-                                $store->cursor(function (string $cursor) use ($store, $push, $pending, $complete): void {
+                        $store->acknowledge($push->acknowledged, $step(function () use ($store, $push, $complete, $step, $run): void {
+                            $store->reject($push->rejected, $this->maxAttempts, $step(function () use ($store, $push, $complete, $step, $run): void {
+                                $store->cursor($step(function (string $cursor) use ($store, $push, $complete, $step, $run): void {
                                     $this->pullPages(
                                         $store,
                                         $cursor,
                                         0,
                                         0,
+                                        $step,
                                         function (
                                             string $next,
                                             int $pulled,
                                             int $conflicts,
                                             ?string $error,
-                                        ) use ($push, $pending, $complete): void {
+                                        ) use ($push, $complete, $run): void {
+                                            if (!$this->finish($run)) {
+                                                return;
+                                            }
                                             if ($error !== null) {
                                                 $this->fail($complete, $error);
 
                                                 return;
                                             }
-                                            $this->running = false;
                                             $complete(new SyncRunReport(
                                                 $push->rejected === []
                                                     ? SyncRunState::Succeeded
@@ -117,15 +155,13 @@ final class SyncEngine
                                             ));
                                         },
                                     );
-                                });
-                            });
-                        });
-                    });
-                });
-            });
-        } catch (Throwable $error) {
-            $this->fail($complete, $error->getMessage());
-        }
+                                }));
+                            }));
+                        }));
+                    }));
+                }));
+            }));
+        })();
     }
 
     /**
@@ -151,47 +187,55 @@ final class SyncEngine
             );
         }
         $this->running = true;
-        $store = $this->bindFailures(function (Throwable $error) use ($failed): void {
-            $this->running = false;
-            if ($failed === null) {
+        // A sign-out is a run of its own: a late failure of the last
+        // synchronization no longer matches it and cannot end it.
+        $run = ++$this->run;
+        $store = $this->bindFailures(function (Throwable $error) use ($failed, $run): void {
+            if (!$this->finish($run) || $failed === null) {
                 throw $error;
             }
             $failed($error);
         });
 
         try {
-            $store->initialize(function () use ($store, $complete): void {
-                $store->clear(function () use ($complete): void {
-                    $this->running = false;
+            $store->initialize(function () use ($store, $complete, $run): void {
+                $store->clear(function () use ($complete, $run): void {
+                    if (!$this->finish($run)) {
+                        return;
+                    }
                     $complete();
                 });
             });
         } catch (Throwable $error) {
-            $this->running = false;
+            $this->finish($run);
 
             throw $error;
         }
     }
 
-    /** @param Closure(string, int, int, ?string): void $complete */
+    /**
+     * @param Closure(Closure): Closure $step guards a callback of the run
+     * @param Closure(string, int, int, ?string): void $complete
+     */
     private function pullPages(
         SyncStore $store,
         string $cursor,
         int $page,
         int $total,
+        Closure $step,
         Closure $complete,
     ): void {
         $this->transport->pull(
             $cursor,
             $this->batchSize,
-            function (SyncPullResult $result) use ($store, $cursor, $page, $total, $complete): void {
+            $step(function (SyncPullResult $result) use ($store, $cursor, $page, $total, $step, $complete): void {
                 if ($result->error !== null) {
                     // The stored cursor was refused (tampered, expired or
                     // issued to another account): pull the whole feed once.
                     // The outbox is untouched and an empty cursor cannot be
                     // refused again, so this never loops.
                     if ($result->cursorRejected && $page === 0 && $cursor !== '') {
-                        $this->pullPages($store, '', 0, $total, $complete);
+                        $this->pullPages($store, '', 0, $total, $step, $complete);
 
                         return;
                     }
@@ -203,7 +247,7 @@ final class SyncEngine
                     $result->changes,
                     $result->cursor,
                     $this->resolver,
-                    function (int $conflicts) use ($store, $result, $page, $total, $complete): void {
+                    $step(function (int $conflicts) use ($store, $result, $page, $total, $step, $complete): void {
                         $nextTotal = $total + count($result->changes);
                         if ($result->hasMore) {
                             if ($page + 1 >= $this->maxPullPages) {
@@ -221,6 +265,7 @@ final class SyncEngine
                                 $result->cursor,
                                 $page + 1,
                                 $nextTotal,
+                                $step,
                                 static function (
                                     string $cursor,
                                     int $pulled,
@@ -239,9 +284,9 @@ final class SyncEngine
                             return;
                         }
                         $complete($result->cursor, $nextTotal, $conflicts, null);
-                    },
+                    }),
                 );
-            },
+            }),
         );
     }
 
@@ -259,10 +304,25 @@ final class SyncEngine
             : $this->store;
     }
 
+    private function active(int $run): bool
+    {
+        return $this->running && $this->run === $run;
+    }
+
+    /** Ends $run; false when it already ended, or another run or sign-out took the engine. */
+    private function finish(int $run): bool
+    {
+        if (!$this->active($run)) {
+            return false;
+        }
+        $this->running = false;
+
+        return true;
+    }
+
     /** @param Closure(SyncRunReport): void $complete */
     private function fail(Closure $complete, string $message): void
     {
-        $this->running = false;
         $complete(new SyncRunReport(SyncRunState::Failed, 0, 0, 0, '', $message));
     }
 
